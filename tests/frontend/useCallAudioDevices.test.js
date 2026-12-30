@@ -181,4 +181,172 @@ describe("useCallAudioDevices", () => {
         );
         expect(getUserMedia).toHaveBeenCalledTimes(1);
     });
+    it("selects and names the actual active microphone instead of the first enumerated input", async () => {
+        const devices = useCallAudioDevices();
+        stubMediaDevices({
+            getUserMedia: vi.fn(),
+            enumerateDevices: vi.fn().mockResolvedValue([
+                { kind: "audioinput", deviceId: "phone", label: "iPhone Microphone" },
+                { kind: "audioinput", deviceId: "buds", label: "AirPods" },
+            ]),
+        });
+        await devices.refreshAudioDevices({
+            track: { label: "AirPods", getSettings: () => ({ deviceId: "buds" }) },
+            autoSelect: true,
+        });
+        expect(devices.selectedAudioInputId.value).toBe("buds");
+        expect(devices.audioOutputDevices.value[0].deviceId).toBe("__meshchat_default_out__");
+    });
+
+    it("retains the actual track label with OS-default routing when device IDs are hidden", async () => {
+        const devices = useCallAudioDevices();
+        stubMediaDevices({ getUserMedia: vi.fn(), enumerateDevices: vi.fn().mockResolvedValue([]) });
+        await devices.refreshAudioDevices({ track: { label: "AirPods", getSettings: () => ({}) }, autoSelect: true });
+        expect(devices.audioInputDevices.value[0].label).toBe("AirPods");
+        expect(devices.selectedAudioInputId.value).toBe("__meshchat_default_in__");
+        await devices.refreshAudioDevices({ preserveNames: true });
+        expect(devices.audioInputDevices.value[0].label).toBe("AirPods");
+    });
+
+    it("discovers named devices while the temporary track is active and then stops it", async () => {
+        const devices = useCallAudioDevices();
+        let capturing = false;
+        const track = {
+            label: "AirPods",
+            getSettings: () => ({ deviceId: "buds" }),
+            stop: vi.fn(() => {
+                capturing = false;
+            }),
+        };
+        const getUserMedia = vi.fn(async () => {
+            capturing = true;
+            return { getAudioTracks: () => [track], getTracks: () => [track] };
+        });
+        stubMediaDevices({
+            getUserMedia,
+            enumerateDevices: vi.fn(async () =>
+                capturing ? [{ kind: "audioinput", deviceId: "buds", label: "AirPods" }] : []
+            ),
+        });
+        let eligible = false;
+        const discovery = devices.createDeviceDiscovery(() => eligible);
+        discovery.start();
+        expect(getUserMedia).not.toHaveBeenCalled();
+        eligible = true;
+        try {
+            await discovery.refresh();
+            expect(getUserMedia).toHaveBeenCalledWith({ audio: true });
+            expect(track.stop).toHaveBeenCalledTimes(1);
+            expect(capturing).toBe(false);
+            expect(devices.selectedAudioInputId.value).toBe("buds");
+            await discovery.refresh({ type: "focus" });
+            expect(getUserMedia).toHaveBeenCalledTimes(1);
+            expect(devices.audioInputDevices.value[0].label).toBe("AirPods");
+        } finally {
+            discovery.stop();
+        }
+    });
+
+    it("stops a late permission-probe stream after leaving the phone page", async () => {
+        const devices = useCallAudioDevices();
+        let resolveStream;
+        const getUserMedia = vi.fn(
+            () =>
+                new Promise((resolve) => {
+                    resolveStream = resolve;
+                })
+        );
+        stubMediaDevices({ getUserMedia, enumerateDevices: vi.fn().mockResolvedValue([]) });
+        const track = { label: "AirPods", stop: vi.fn() };
+        let eligible = false;
+        const discovery = devices.createDeviceDiscovery(() => eligible);
+        discovery.start();
+        eligible = true;
+        const pending = discovery.refresh();
+        await vi.waitFor(() => expect(getUserMedia).toHaveBeenCalledTimes(1));
+        discovery.stop();
+        resolveStream({ getAudioTracks: () => [track], getTracks: () => [track] });
+        await pending;
+        expect(track.stop).toHaveBeenCalledTimes(1);
+        expect(devices.selectedAudioInputId.value).toBe("__meshchat_default_in__");
+    });
+    it("does not probe after microphone permission is denied", async () => {
+        const descriptor = Object.getOwnPropertyDescriptor(navigator, "permissions");
+        Object.defineProperty(navigator, "permissions", {
+            configurable: true,
+            value: { query: vi.fn().mockResolvedValue({ state: "denied" }) },
+        });
+        const devices = useCallAudioDevices();
+        const getUserMedia = vi.fn();
+        stubMediaDevices({ getUserMedia, enumerateDevices: vi.fn().mockResolvedValue([]) });
+        let eligible = false;
+        const discovery = devices.createDeviceDiscovery(() => eligible);
+        discovery.start();
+        eligible = true;
+        try {
+            await discovery.refresh();
+            expect(getUserMedia).not.toHaveBeenCalled();
+        } finally {
+            discovery.stop();
+            if (descriptor) Object.defineProperty(navigator, "permissions", descriptor);
+            else Reflect.deleteProperty(navigator, "permissions");
+        }
+    });
+
+    it("releases an active probe when the phone page becomes ineligible", async () => {
+        const devices = useCallAudioDevices();
+        const track = { label: "AirPods", getSettings: () => ({}), stop: vi.fn() };
+        const getUserMedia = vi.fn().mockResolvedValue({
+            getAudioTracks: () => [track],
+            getTracks: () => [track],
+        });
+        let resolveEnumeration;
+        const enumerateDevices = vi.fn(
+            () =>
+                new Promise((resolve) => {
+                    resolveEnumeration = resolve;
+                })
+        );
+        stubMediaDevices({ getUserMedia, enumerateDevices });
+        let eligible = false;
+        const discovery = devices.createDeviceDiscovery(() => eligible);
+        discovery.start();
+        eligible = true;
+        const pending = discovery.refresh();
+        try {
+            await vi.waitFor(() => expect(enumerateDevices).toHaveBeenCalledTimes(1));
+            eligible = false;
+            await discovery.refresh();
+            expect(track.stop).toHaveBeenCalledTimes(1);
+            resolveEnumeration([{ kind: "audioinput", deviceId: "buds", label: "AirPods" }]);
+            await pending;
+            expect(track.stop).toHaveBeenCalledTimes(1);
+            expect(devices.selectedAudioInputId.value).toBe("__meshchat_default_in__");
+        } finally {
+            discovery.stop();
+        }
+    });
+
+    it("bounds the time a probe holds the microphone if device enumeration hangs", async () => {
+        vi.useFakeTimers();
+        const devices = useCallAudioDevices();
+        const track = { label: "AirPods", getSettings: () => ({}), stop: vi.fn() };
+        stubMediaDevices({
+            getUserMedia: vi.fn().mockResolvedValue({ getAudioTracks: () => [track], getTracks: () => [track] }),
+            enumerateDevices: vi.fn(() => new Promise(() => {})),
+        });
+        let eligible = false;
+        const discovery = devices.createDeviceDiscovery(() => eligible);
+        discovery.start();
+        eligible = true;
+        const pending = discovery.refresh();
+        try {
+            await vi.advanceTimersByTimeAsync(1501);
+            await pending;
+            expect(track.stop).toHaveBeenCalledTimes(1);
+        } finally {
+            discovery.stop();
+            vi.useRealTimers();
+        }
+    });
 });
