@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: 0BSD
 
 import { ref } from "vue";
+import { queryMicrophonePermissionState } from "../webAudioMicPermission.js";
 
 /**
  * Audio device enumeration and selection state for CallPage: browser
@@ -14,10 +15,13 @@ import { ref } from "vue";
  * capture graph and applies selectedAudioOutputId via setSinkId.
  */
 export function useCallAudioDevices() {
-    const audioInputDevices = ref([]);
-    const audioOutputDevices = ref([]);
-    const selectedAudioInputId = ref(null);
-    const selectedAudioOutputId = ref(null);
+    const defaultIn = { deviceId: "__meshchat_default_in__", kind: "audioinput", label: "Default", groupId: "" };
+    const defaultOut = { deviceId: "__meshchat_default_out__", kind: "audiooutput", label: "Default", groupId: "" };
+    const audioInputDevices = ref([defaultIn]);
+    const audioOutputDevices = ref([defaultOut]);
+    const selectedAudioInputId = ref(defaultIn.deviceId);
+    const selectedAudioOutputId = ref(defaultOut.deviceId);
+    let refreshGeneration = 0;
 
     function getMediaDevicesApi() {
         const mediaDevices = navigator?.mediaDevices;
@@ -89,61 +93,168 @@ export function useCallAudioDevices() {
         }
     }
 
-    async function refreshAudioDevices() {
-        const defaultIn = {
-            deviceId: "__meshchat_default_in__",
-            kind: "audioinput",
-            label: "Default",
-            groupId: "",
-        };
-        const defaultOut = {
-            deviceId: "__meshchat_default_out__",
-            kind: "audiooutput",
-            label: "Default",
-            groupId: "",
-        };
+    /**
+     * Browser labels may disappear again after the permission probe has stopped.
+     * Preserve the last known list on passive refreshes, but never invent a named
+     * audio output. The OS audio route remains the fallback.
+     * @param {{track?: MediaStreamTrack, autoSelect?: boolean, preserveNames?: boolean, isCurrent?: () => boolean}} [options]
+     */
+    async function refreshAudioDevices(options = {}) {
+        const generation = ++refreshGeneration;
+        const track = options.track;
+        const label = track?.label || "";
+        const trackId = track?.getSettings?.()?.deviceId;
+        const inputFallback = label ? { ...defaultIn, label } : defaultIn;
+        let devices = [];
         try {
             const mediaDevices = getMediaDevicesApi();
-            if (!mediaDevices) {
-                audioInputDevices.value = [defaultIn];
-                audioOutputDevices.value = [defaultOut];
-                return;
+            if (hasEnumerateDevicesApi(mediaDevices)) {
+                devices = await mediaDevices.enumerateDevices();
             }
-            if (!hasEnumerateDevicesApi(mediaDevices)) {
-                audioInputDevices.value = [defaultIn];
-                audioOutputDevices.value = [defaultOut];
-                return;
-            }
-            const devices = await mediaDevices.enumerateDevices();
-            let inputs = devices.filter((d) => d.kind === "audioinput");
-            let outputs = devices.filter((d) => d.kind === "audiooutput");
-            // Pre-permission lists often have blank deviceId and blank labels.
-            // Keep the Default placeholder so we do not lock onto phantom IDs.
-            const inputsUsable = inputs.some((d) => d.deviceId && String(d.deviceId).trim() !== "" && d.label);
-            if (!inputsUsable) {
-                inputs = /** @type {MediaDeviceInfo[]} */ ([defaultIn]);
-            }
-            const outputsUsable = outputs.some((d) => d.deviceId && String(d.deviceId).trim() !== "" && d.label);
-            if (!outputsUsable) {
-                outputs = /** @type {MediaDeviceInfo[]} */ ([defaultOut]);
-            }
-            audioInputDevices.value = inputs;
-            audioOutputDevices.value = outputs;
-            const selectedInStillValid = audioInputDevices.value.some((d) => d.deviceId === selectedAudioInputId.value);
-            if (!selectedInStillValid) {
-                selectedAudioInputId.value = audioInputDevices.value[0]?.deviceId || defaultIn.deviceId;
-            }
-            const selectedOutStillValid = audioOutputDevices.value.some(
-                (d) => d.deviceId === selectedAudioOutputId.value
-            );
-            if (!selectedOutStillValid) {
-                selectedAudioOutputId.value = audioOutputDevices.value[0]?.deviceId || defaultOut.deviceId;
-            }
-        } catch (e) {
-            logWebAudioFailure("refresh-devices", e);
-            audioInputDevices.value = [defaultIn];
-            audioOutputDevices.value = [defaultOut];
+        } catch (error) {
+            logWebAudioFailure("refresh-devices", error);
         }
+        if (generation !== refreshGeneration || (options.isCurrent && !options.isCurrent())) return;
+
+        const usable = (device) => Boolean(device.deviceId?.trim() && device.label);
+        let inputs = devices.filter((device) => device.kind === "audioinput" && usable(device));
+        let outputs = devices.filter((device) => device.kind === "audiooutput" && usable(device));
+        const actualInput = track
+            ? inputs.find((device) => trackId && device.deviceId === trackId) ||
+              inputs.find((device) => label && device.label === label)
+            : undefined;
+        // Some browsers expose a live track label but no device ID. Keep the
+        // default ID in that case so capture still follows the OS's routing.
+        if (track && label && !actualInput) inputs = [inputFallback, ...inputs];
+        if (!inputs.length) inputs = options.preserveNames ? audioInputDevices.value : [inputFallback];
+        if (!outputs.length) outputs = options.preserveNames ? audioOutputDevices.value : [defaultOut];
+
+        audioInputDevices.value = inputs;
+        audioOutputDevices.value = outputs;
+        if (track && options.autoSelect && (actualInput || label)) {
+            selectedAudioInputId.value = actualInput?.deviceId || inputFallback.deviceId;
+        } else if (!inputs.some((device) => device.deviceId === selectedAudioInputId.value)) {
+            selectedAudioInputId.value = inputs[0]?.deviceId || defaultIn.deviceId;
+        }
+        if (!outputs.some((device) => device.deviceId === selectedAudioOutputId.value)) {
+            selectedAudioOutputId.value = outputs[0]?.deviceId || defaultOut.deviceId;
+        }
+    }
+
+    /**
+     * A short, local permission probe for the visible, idle browser Phone tab.
+     * No AudioContext, recording, socket, or processing pipeline is created.
+     * @param {() => boolean} isEligible
+     */
+    function createDeviceDiscovery(isEligible) {
+        let mounted = false;
+        let attempted = false;
+        let pending = false;
+        let generation = 0;
+        let lastProbeAt = 0;
+        const releasedStreams = new WeakSet();
+        /** @type {MediaStream | null} */
+        let probeStream = null;
+        /** @type {MediaDevices | null} */
+        let observedMedia = null;
+
+        function release(stream) {
+            if (!stream || releasedStreams.has(stream)) return;
+            releasedStreams.add(stream);
+            for (const track of stream.getTracks()) {
+                try {
+                    track.stop();
+                } catch {
+                    // Continue releasing all tracks.
+                }
+            }
+        }
+
+        function cancel() {
+            generation++;
+            release(probeStream);
+            probeStream = null;
+        }
+
+        function eligible() {
+            return mounted && isEligible() && document.visibilityState !== "hidden";
+        }
+
+        async function refresh(event) {
+            if (!eligible()) {
+                cancel();
+                return;
+            }
+            if (pending) return;
+            const media = getMediaDevicesApi();
+            const deviceChanged = event?.type === "devicechange" && Date.now() - lastProbeAt > 5000;
+            if (!media || window.isSecureContext === false || (attempted && !deviceChanged)) {
+                await refreshAudioDevices({ preserveNames: true });
+                return;
+            }
+            pending = true;
+            const current = ++generation;
+            const isCurrent = () => generation === current && eligible();
+            let stream = null;
+            let timer;
+            try {
+                const permission = await queryMicrophonePermissionState();
+                if (!isCurrent()) return;
+                if (permission === "denied" || (attempted && permission !== "granted")) {
+                    await refreshAudioDevices({ preserveNames: true, isCurrent });
+                    return;
+                }
+                attempted = true;
+                stream = await media.getUserMedia({ audio: true });
+                if (!isCurrent()) return;
+                probeStream = stream;
+                // Enumerate before stopping: WebKit can hide labels again as soon
+                // as the track is released. Bound the time spent holding a track.
+                await Promise.race([
+                    refreshAudioDevices({ track: stream.getAudioTracks()[0], autoSelect: true, isCurrent }),
+                    new Promise((resolve) => {
+                        timer = setTimeout(resolve, 1500);
+                    }),
+                ]);
+            } catch (error) {
+                release(stream);
+                if (probeStream === stream) probeStream = null;
+                if (isCurrent()) {
+                    logWebAudioFailure("automatic-device-discovery", error);
+                    await refreshAudioDevices({ preserveNames: true, isCurrent });
+                }
+            } finally {
+                clearTimeout(timer);
+                if (generation === current) generation++;
+                lastProbeAt = Date.now();
+                // A pending permission request may resolve after cancellation.
+                // In that case the new stream still needs to be released.
+                if (probeStream === stream) probeStream = null;
+                release(stream);
+                pending = false;
+            }
+        }
+
+        function start() {
+            if (mounted) return;
+            mounted = true;
+            observedMedia = getMediaDevicesApi();
+            observedMedia?.addEventListener?.("devicechange", refresh);
+            document.addEventListener("visibilitychange", refresh);
+            window.addEventListener("focus", refresh);
+            void refresh();
+        }
+
+        function stop() {
+            mounted = false;
+            cancel();
+            observedMedia?.removeEventListener?.("devicechange", refresh);
+            observedMedia = null;
+            document.removeEventListener("visibilitychange", refresh);
+            window.removeEventListener("focus", refresh);
+        }
+
+        return { start, stop, refresh };
     }
 
     return {
@@ -157,5 +268,6 @@ export function useCallAudioDevices() {
         pickWebAudioMicConstraints,
         getUserMediaWithMicFallback,
         refreshAudioDevices,
+        createDeviceDiscovery,
     };
 }
