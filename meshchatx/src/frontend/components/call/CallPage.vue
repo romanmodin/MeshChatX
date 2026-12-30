@@ -226,6 +226,7 @@ const {
     pickWebAudioMicConstraints,
     getUserMediaWithMicFallback,
     refreshAudioDevices,
+    createDeviceDiscovery,
 } = useCallAudioDevices();
 
 const callPageCtx = {
@@ -673,6 +674,15 @@ const callDuration = computed(() => {
     return Utils.formatMinutesSeconds(duration);
 });
 
+const audioDeviceDiscovery = createDeviceDiscovery(
+    () =>
+        showWebAudioDeviceSelector.value && activeTab.value === "phone" && !activeCall.value && !initiationStatus.value
+);
+
+watch([showWebAudioDeviceSelector, activeTab, activeCall, initiationStatus], () => {
+    void audioDeviceDiscovery.refresh();
+});
+
 watch(destinationHash, () => {
     selectedSuggestionIndex.value = -1;
 });
@@ -737,9 +747,11 @@ onMounted(() => {
     if (tab) {
         activeTab.value = tab;
     }
+    audioDeviceDiscovery.start();
 });
 
 onBeforeUnmount(() => {
+    audioDeviceDiscovery.stop();
     abandonPendingStatus();
     GlobalEmitter.off(EMITTER_EVENTS.TELEPHONE_HISTORY_UPDATED, getHistory);
     GlobalEmitter.off(EMITTER_EVENTS.TELEPHONE_HISTORY_UPDATED, getVoicemails);
